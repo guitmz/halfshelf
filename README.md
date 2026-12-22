@@ -4,7 +4,8 @@ halfshelf is a small userland loader for SHELF style binaries on Linux x64, writ
 
 This is the companion code for the tmp.0ut article at https://tmpout.sh/5/14.html
 
-It is a sibling of [halfexec](https://github.com/guitmz/halfexec), a more general userland ELF loader that also handles dynamic and fixed address binaries.
+It is a sibling of [halfexec](https://github.com/guitmz/halfexec), a more general userland ELF loader that also handles dynamic and fixed address binaries. 
+Check also [phork](https://github.com/guitmz/phork).
 
 ## Tools
 
