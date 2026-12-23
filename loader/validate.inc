@@ -36,25 +36,21 @@
 ; SHELF pre scan.
 ;
 ; inspects program headers and enforces the SHELF image shape, discovers
-; the single PT_LOAD span used to reserve the runtime window, and collects
+; the single PT_LOAD used to size the runtime window, and collects
 ; PT_DYNAMIC/PT_TLS metadata for later direct entry setup.
 ;
 ; expects the classic simplified image shape: ET_DYN, exactly one PT_LOAD,
 ; p_offset == 0, p_vaddr == 0, no PT_INTERP
 scanDynImage:
-    mov [baseAddr], 0
     mov qword [phdrRuntime], 0
     mov byte [hasDynamic], 0
     mov byte [hasTls], 0
-    mov byte [stackProt], PROT_READ or PROT_WRITE
     mov qword [dynamicVaddr], 0
     mov qword [dynamicSize], 0
     mov qword [tlsVaddr], 0
     mov qword [tlsFilesz], 0
     mov qword [tlsMemsz], 0
     mov qword [tlsAlign], 0
-    mov qword [imageMinVaddr], -1
-    mov qword [imageMaxVaddr], 0
     mov qword [loadCount], 0
     lea rbx, [buffer]
     add rbx, [ehdr.phoff]
@@ -104,52 +100,17 @@ scanDynImage:
         jne invalidShelf
         cmp qword [phdr.vaddr], 0
         jne invalidShelf
-        mov rax, [phdr.vaddr]
-        and rax, -PAGE_SIZE
-        mov rdx, [phdr.vaddr]
-        add rdx, [phdr.memsz]
-        add rdx, PAGE_SIZE - 1
-        and rdx, -PAGE_SIZE
-        UPDATE_LOAD_SPAN rax, rdx, imageMinVaddr, imageMaxVaddr
+        mov rax, [phdr.filesz]
+        mov [loadFilesz], rax
+        mov rax, [phdr.memsz]
+        mov [loadMemsz], rax
+        mov eax, [phdr.flags]
+        mov dword [loadFlags], eax
         .scanDynNext:
         movzx rax, word [ehdr.phentsize]
         add rbx, rax
         dec rcx
         jmp .scanDynLoop
     .scanDynDone:
-    mov rax, [imageMinVaddr]
-    cmp rax, -1
-    je invalidElf
     cmp qword [loadCount], 1
     jne invalidShelf
-    mov rdx, [imageMaxVaddr]
-    sub rdx, rax
-    mov [imageSpanSize], rdx
-    jmp getDynAddr
-
-; Reserve an address window large enough for the whole PT_LOAD span.
-; The chosen load bias is reserved_base - lowest_load_vaddr. Keep the
-; reservation alive until segment mapping overwrites it with MAP_FIXED,
-; that avoids transient reuse of the chosen address range by later
-; mappings in the same process
-getDynAddr:
-    lea rsi, [dbgReserveDynMsg]
-    mov rdx, dbgReserveDynMsgLen
-    call debugWrite
-    xor rdi, rdi                                  ; operating system will choose mapping destination
-    mov rsi, [imageSpanSize]                      ; reserve the full PT_LOAD span
-    mov rdx, PROT_READ or PROT_WRITE              ; protect RW
-    mov r10, MAP_PRIVATE or MAP_ANON             ; pages will be private and anonymous
-    mov r8, -1                                     ; no fd because anonymous
-    xor r9, r9                                    ; no offset because anonymous
-    mov rax, SYS_MMAP
-    syscall
-    test rax, rax
-    js mmapFailed
-    mov rdx, [imageMinVaddr]
-    sub rax, rdx
-    mov qword [baseAddr], rax                     ; save load bias for future use
-    lea rsi, [dbgLoadBiasMsg]
-    mov rdx, dbgLoadBiasMsgLen
-    mov rax, [baseAddr]
-    call debugPrintHexLine

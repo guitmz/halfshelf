@@ -1,6 +1,7 @@
-; Code shared by halfshelf and headshelf. Debug tracing, the error exits both
-; loaders reach, and the final exit. Everything here is syscall only so it
-; still works before the target has a libc, TLS block or stack of its own
+; Code shared by halfshelf and headshelf. Memory mapping, debug tracing, the
+; error exits both loaders reach, and the final exit. Everything here is syscall
+; only so it still works before the target has a libc, TLS block or stack of its
+; own
 
 ; Turn tracing on when the loader's own environment has HALFSHELF_DEBUG set to
 ; anything other than empty or "0". Takes rbx = envp, clobbers rbx rdx rdi rsi
@@ -107,6 +108,96 @@ debugPrintHexLine:
     pop rax
     .done:
     ret
+
+; Map rsi bytes of fresh zeroed memory with permissions edx, address in rax
+mapAnon:
+    xor edi, edi
+    mov r10, MAP_PRIVATE or MAP_ANON
+    mov r8, -1
+    xor r9, r9
+    mov rax, SYS_MMAP
+    syscall
+    test rax, rax
+    js mmapFailed
+    ret
+
+; Map the RW image window and the target stack.
+; Takes rax = p_memsz and rbx = program header table
+mapImageAndStack:
+    lea rsi, [dbgReserveDynMsg]
+    mov rdx, dbgReserveDynMsgLen
+    call debugWrite
+    add rax, PAGE_SIZE - 1
+    jc mmapFailed
+    and rax, -PAGE_SIZE
+    mov [imageSpanSize], rax
+    mov r12d, PROT_READ or PROT_WRITE             ; stack permissions
+    mov r13d, PAGE_SIZE                           ; image alignment
+    movzx ecx, word [ehdr.phnum]
+    .nextPhdr:
+        dec ecx
+        js .scanned
+        cmp dword [rbx + PHDR.type], PT_LOAD
+        jne .notLoad
+        cmp r13, [rbx + PHDR.align]
+        jae .notLoad
+        mov r13, [rbx + PHDR.align]
+        .notLoad:
+        cmp dword [rbx + PHDR.type], PT_GNU_STACK
+        jne .notStack
+        test dword [rbx + PHDR.flags], PF_X       ; the kernel ignores the other bits too
+        jz .notStack
+        or r12d, PROT_EXEC
+        .notStack:
+        add rbx, sizeof.PHDR
+        jmp .nextPhdr
+    .scanned:
+    lea rax, [r13 - 1]
+    test rax, r13                                 ; only a power of two passes
+    jnz invalidAddress
+    mov rsi, [imageSpanSize]
+    add rsi, r13                                  ; room to round the base up
+    jc mmapFailed
+    sub rsi, PAGE_SIZE
+    mov edx, PROT_READ or PROT_WRITE
+    call mapAnon
+    lea rax, [rax + r13 - 1]
+    neg r13
+    and rax, r13
+    mov [baseAddr], rax
+    lea rsi, [dbgLoadBiasMsg]
+    mov rdx, dbgLoadBiasMsgLen
+    call debugPrintHexLine
+
+    mov rsi, STACK_SIZE
+    mov edx, r12d
+    call mapAnon
+    mov [stackAddr], rax
+    lea rsi, [dbgStackMsg]
+    mov rdx, dbgStackMsgLen
+    call debugPrintHexLine
+    mov rdi, rax
+    mov rsi, STACK_GUARD_SIZE
+    xor edx, edx
+    mov rax, SYS_MPROTECT
+    syscall
+    test rax, rax
+    js mprotectFailed
+    ret
+
+; Refuse rdx bytes at image offset rax unless they fit in the image.
+; Clobbers rdx
+checkRange:
+    add rdx, rax
+    jc invalidAddress
+    cmp rdx, [imageSpanSize]
+    ja invalidAddress
+    ret
+
+invalidAddress:
+    lea rsi, [invalidAddressMsg]
+    mov rdx, invalidAddressMsgLen
+    jmp writeError
 
 unsupportedReloc:
     lea rsi, [unsupportedRelocMsg]

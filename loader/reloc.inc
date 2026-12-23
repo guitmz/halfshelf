@@ -1,6 +1,24 @@
 ; Direct entry relocation handling for ET_DYN. It just knows specific kinds of
 ; relocations that we actually need and nothing else
 relocate:
+    ; The image is populated, so install its final permissions first
+    mov r8d, dword [loadFlags]
+    ELF_FLAGS_TO_PROT r8d, edx
+    mov rdi, [baseAddr]
+    mov rsi, [imageSpanSize]
+    mov rax, SYS_MPROTECT
+    syscall
+    test rax, rax
+    js mprotectFailed
+    mov rax, [ehdr.entry]
+    mov edx, 1
+    call checkRange
+    mov rax, [dynamicVaddr]
+    mov rdx, [dynamicSize]
+    call checkRange
+    mov rax, [tlsVaddr]
+    mov rdx, [tlsFilesz]
+    call checkRange
     cmp byte [hasDynamic], 0
     je prepareTlsAndStack
     lea rsi, [dbgRelocMsg]
@@ -45,8 +63,23 @@ relocate:
         jmp .nextDynamic
         .notDtPltRelSz:
         cmp rax, DT_PLTREL
-        jne .nextDynamic
+        jne .notDtPltRel
         mov [pltrelType], rdx                     ; DT_PLTREL says whether JMPREL holds Elf64_Rela or Elf64_Rel entries, only the Rela encoding is handled here
+        jmp .nextDynamic
+        .notDtPltRel:
+        cmp rax, DT_RELR
+        jne .nextDynamic
+        ; glibc applies these itself and a second pass would break its
+        ; pointers, so just warn
+        push rsi
+        push rcx
+        mov rdi, STDERR
+        lea rsi, [relrMsg]
+        mov rdx, relrMsgLen
+        mov rax, SYS_WRITE
+        syscall
+        pop rcx
+        pop rsi
         .nextDynamic:
         add rsi, sizeof.DYN
         dec rcx
@@ -89,6 +122,9 @@ relocate:
 ; and writes its answer. Any other type bails, since only a real dynamic
 ; linker could resolve it
 applyRelaTable:
+    mov rax, rsi
+    mov rdx, rcx
+    call checkRange
     mov rax, rcx
     xor edx, edx
     mov r8, sizeof.RELA
@@ -106,8 +142,11 @@ applyRelaTable:
         .known:
         cmp rax, r12
         jne .next
+        mov rax, [rsi + RELA.offset]              ; the slot to patch
+        mov edx, 8
+        call checkRange
         mov rdi, [baseAddr]
-        add rdi, [rsi + RELA.offset]              ; the slot to patch
+        add rdi, rax
         mov rax, [baseAddr]
         add rax, [rsi + RELA.addend]
         cmp r12, R_X86_64_IRELATIVE

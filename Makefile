@@ -26,7 +26,7 @@ define run_expect
 	status=$$?; \
 	if [ $$status -ne $(2) ]; then \
 		echo "FAIL: ./$(LOADER) $(1) exited $$status, expected $(2)"; \
-		exit $$status; \
+		exit 1; \
 	fi
 endef
 
@@ -35,7 +35,7 @@ define run_headless_expect
 	status=$$?; \
 	if [ $$status -ne $(4) ]; then \
 		echo "FAIL: ./$(HLOADER) $(1) $(2) $(3) exited $$status, expected $(4)"; \
-		exit $$status; \
+		exit 1; \
 	fi
 endef
 
@@ -44,7 +44,7 @@ define run_memfd_expect
 	status=$$?; \
 	if [ $$status -ne $(4) ]; then \
 		echo "FAIL: cat $(1) | ./$(HLOADER) --memfd $(2) $(3) exited $$status, expected $(4)"; \
-		exit $$status; \
+		exit 1; \
 	fi
 endef
 
@@ -98,38 +98,61 @@ run: all $(SHELF_TEST).meta $(SHELF_TLS_ARGV).meta $(SHELF_TEST).binmeta $(SHELF
 	$(call run_memfd_expect,$(SHELF_TEST).payload,$(SHELF_TEST).binmeta,,7)
 	$(call run_memfd_expect,$(SHELF_TLS_ARGV).payload,$(SHELF_TLS_ARGV).binmeta,alpha beta,7)
 
-# Each case must be refused with exit status 1. A crash exits with a signal
-# status instead, so it fails the check rather than passing as a refusal
+# Each case must be refused with exit status 1 and the message for that fault.
+# A crash exits with a signal status, so it fails the check
 define expect_refused
 	@$(1) >$(BUILD)/corrupt.out 2>$(BUILD)/corrupt.err; \
 	status=$$?; \
-	if [ $$status -ne 1 ]; then \
-		echo "FAIL $(1) exited $$status, expected a clean refusal with status 1"; \
+	if [ $$status -ne 1 ] || ! grep -q "$(2)" $(BUILD)/corrupt.err; then \
+		echo "FAIL $(1) exited $$status, expected status 1 and the message $(2)"; \
 		exit 1; \
 	fi
 endef
 
+# Copy file 1 to build/2 and write the bytes 3 at offset 4
+define patch
+	@cp $(1) $(BUILD)/$(2)
+	@printf '$(3)' | dd of=$(BUILD)/$(2) bs=1 seek=$(4) conv=notrunc 2>/dev/null
+endef
+
+BAD_META := missing fields
+BAD_ADDRESS := does not fit the loaded image
+
 corrupt-tests: all $(SHELF_TEST) $(SHELF_TEST).meta $(SHELF_TEST).binmeta
 	@cp $(SHELF_TEST).binmeta $(BUILD)/bad_truncated
 	@truncate -s -1 $(BUILD)/bad_truncated
-	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_truncated)
-	@cp $(SHELF_TEST).binmeta $(BUILD)/bad_magic
-	@printf 'X' | dd of=$(BUILD)/bad_magic bs=1 seek=0 conv=notrunc 2>/dev/null
-	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_magic)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_truncated,$(BAD_META))
+	$(call patch,$(SHELF_TEST).binmeta,bad_magic,X,0)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_magic,$(BAD_META))
 	@cp $(SHELF_TEST).binmeta $(BUILD)/bad_trailing
 	@printf 'X' >> $(BUILD)/bad_trailing
-	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_trailing)
-	@cp $(SHELF_TEST).binmeta $(BUILD)/bad_memsz
-	@printf '\000\000\000\000\000\000\000\000' | dd of=$(BUILD)/bad_memsz bs=1 seek=72 conv=notrunc 2>/dev/null
-	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_memsz)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_trailing,$(BAD_META))
+	@cp $(SHELF_TEST).meta $(BUILD)/bad_trailing_text
+	@printf 'X' >> $(BUILD)/bad_trailing_text
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_trailing_text,$(BAD_META))
+	$(call patch,$(SHELF_TEST).binmeta,bad_memsz,\000\000\000\000\000\000\000\000,72)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_memsz,$(BAD_META))
+	$(call patch,$(SHELF_TEST).binmeta,bad_entry,\001,13)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_entry,$(BAD_ADDRESS))
+	$(call patch,$(SHELF_TEST).binmeta,bad_dynamic,\001,93)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_dynamic,$(BAD_ADDRESS))
+	$(call patch,$(SHELF_TEST).binmeta,bad_tls,\001,109)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_tls,$(BAD_ADDRESS))
+	$(call patch,$(SHELF_TEST).binmeta,bad_tls_align,\003,128)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_tls_align,PT_TLS size or alignment)
 	@head -c -1 $(SHELF_TEST).meta > $(BUILD)/bad_long_phdr_hex
 	@printf '%08192d\n' 0 >> $(BUILD)/bad_long_phdr_hex
-	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_long_phdr_hex)
-	@cp $(SHELF_TEST) $(BUILD)/bad_phoff
-	@printf '\000\000\000\020\000\000\000\000' | dd of=$(BUILD)/bad_phoff bs=1 seek=32 conv=notrunc 2>/dev/null
-	$(call expect_refused,./$(LOADER) $(BUILD)/bad_phoff)
+	$(call expect_refused,./$(HLOADER) $(SHELF_TEST).payload $(BUILD)/bad_long_phdr_hex,$(BAD_META))
+	$(call patch,$(SHELF_TEST),bad_phoff,\000\000\000\020\000\000\000\000,32)
+	$(call expect_refused,./$(LOADER) $(BUILD)/bad_phoff,header layout)
 	@truncate -s 1048577 $(BUILD)/too_large
-	$(call expect_refused,./$(LOADER) $(BUILD)/too_large)
+	$(call expect_refused,./$(LOADER) $(BUILD)/too_large,larger than the fixed)
+	$(call patch,$(SHELF_TEST),bad_machine,\267,18)
+	$(call expect_refused,$(STRIP) $(BUILD)/bad_machine $(BUILD)/x.payload $(BUILD)/x.meta,not a supported)
+	@# A valid header table at offset 4096 instead of right after the ELF header
+	$(call patch,$(SHELF_TEST),moved_phdrs,\000\020,32)
+	@dd if=$(SHELF_TEST) of=$(BUILD)/moved_phdrs bs=8 skip=8 seek=512 count=21 conv=notrunc 2>/dev/null
+	$(call expect_refused,$(STRIP) $(BUILD)/moved_phdrs $(BUILD)/x.payload $(BUILD)/x.meta,not shaped like)
 	@echo "halfshelf corrupt tests: ok"
 
 clean:

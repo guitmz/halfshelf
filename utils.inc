@@ -19,7 +19,6 @@ O_RDONLY  = 0x0
 ; and building a fake stack/TLS area
 MAP_PRIVATE     = 0x2
 MAP_ANON        = 0x20 
-MAP_FIXED       = 0x10 
 PROT_READ       = 0x1
 PROT_WRITE      = 0x2
 PROT_EXEC       = 0x4
@@ -36,7 +35,6 @@ PAGE_SIZE       = 0x1000
 ELFCLASS64      = 0x2
 ELFDATA2LSB     = 0x1
 ET_DYN          = 0x3 
-ET_EXEC         = 0x2
 EM_X86_64       = 0x3e
 EV_CURRENT      = 0x1 ; the only version the ELF spec has ever defined (so far!)
 
@@ -62,19 +60,18 @@ DT_RELASZ       = 0x8
 DT_RELAENT      = 0x9
 DT_PLTREL       = 0x14    ; says whether the PLT/GOT table at DT_JMPREL uses REL or RELA-shaped entries
 DT_JMPREL       = 0x17  ; PLT/GOT relocations live in a table separate from DT_RELA
-DT_RELACOUNT    = 0x6ffffff9  ; count of leading R_X86_64_RELATIVE entries in the RELA table, so the common case can be applied without checking every entry's type
+DT_RELR         = 0x24  ; packed relative relocations, not applied here
 
 ; the only relocation kinds this loader actually resolves, anything else in a
 ; target's RELA table is out of scope and would need a real dynamic linker
 R_X86_64_RELATIVE   = 0x8
 R_X86_64_IRELATIVE  = 0x25
-; The stack reservation is bigger than the part we use to stash copied
-; argv/envp/auxv payloads. STACK_STORAGE_SIZE marks the  storage area for
-; duplicated strings and aux blobs
+; The lowest STACK_GUARD_SIZE bytes of the stack mapping are a no access guard.
+; Copied argv, envp and auxv payloads start right above it
 STACK_SIZE          = 8388608 ; 8*1024*1024
 TLS_TCB_SIZE        = 0x1000    ; space reserved for the thread control block that sits just before the %fs base this loader points at
 TLS_DTV_SIZE        = 0x30     ; dynamic thread vector header, only the generation counter and slot 0 are ever populated since this loader never calls dlopen
-STACK_STORAGE_SIZE  = 0x5000
+STACK_GUARD_SIZE    = 0x5000
 STACK_STRING_SIZE   = 0x40000 ; 256 KB of argv/env strings, even all 1 byte strings need only 2 MB of pointer tables, which stay clear of the string area
 ; Convert ELF PF_* bits into Linux PROT_* bits.
 ;
@@ -95,27 +92,6 @@ macro ELF_FLAGS_TO_PROT flags_reg, out_reg
     test flags_reg, PF_X
     jz .done
     or out_reg, PROT_EXEC
-  .done:
-}
-; Expand the tracked PT_LOAD span with one more segment.
-;
-; min_sym starts at -1. Callers pass already rounded addresses, so the final
-; span can go straight into mmap logic
-macro UPDATE_LOAD_SPAN start_reg, end_reg, min_sym, max_sym
-{
-  local .check_min, .check_max, .done
-    cmp qword [min_sym], -1
-    jne .check_min
-    mov [min_sym], start_reg
-    jmp .check_max
-  .check_min:
-    cmp start_reg, [min_sym]
-    jae .check_max
-    mov [min_sym], start_reg
-  .check_max:
-    cmp end_reg, [max_sym]
-    jbe .done
-    mov [max_sym], end_reg
   .done:
 }
 ; Enter a fully prepared image.

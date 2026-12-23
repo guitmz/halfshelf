@@ -20,7 +20,7 @@ Check also [phork](https://github.com/guitmz/phork).
 * Target files must be 1 MB or smaller
 * Only one PT_LOAD segment is accepted
 * No interpreter, so dynamic binaries are refused
-* Only a small set of relocations is handled
+* Only a small set of relocations is handled. Packed relative relocations (`DT_RELR`) only print a warning, so the target has to apply them itself like glibc does
 * Linux x64 only
 
 ## Build
@@ -41,6 +41,10 @@ Run a SHELF binary.
 ./halfshelf /path/to/program [args...]
 ```
 
+A SHELF binary, with debug output on
+
+![Debug output for a SHELF binary](screenshots/halfshelf.png)
+
 Strip the headers and run the headless payload.
 
 ```sh
@@ -55,6 +59,10 @@ Run the payload straight from stdin.
 ```sh
 cat program.payload | ./headshelf --memfd program.meta [args...]
 ```
+
+A headless payload, stripped and then run from a file and from stdin
+
+![Stripping a program and running the headless payload](screenshots/headshelf.png)
 
 Set `HALFSHELF_DEBUG=1` to print what the loader is doing.
 
@@ -75,7 +83,9 @@ make run
 make corrupt-tests
 ```
 
-`make run` builds the samples into `build/` and runs them through both loaders, in file mode and memfd mode, checking the exit code. One sample, `tests/test_nolibc.c`, has no libc, so nothing in it redoes the loader's relocation, TLS or stack alignment work, and it only passes when the loader got those right. `make corrupt-tests` feeds broken metadata, a bad program header offset and oversized files, and checks that each one is refused with exit status 1 instead of a crash. `make inspect` shows the ELF layout of the samples and `make clean` removes everything.
+![Both test suites passing](screenshots/tests.png)
+
+`make run` builds the samples into `build/` and runs them through both loaders, in file mode and memfd mode, checking the exit code. One sample, `tests/test_nolibc.c`, has no libc, so nothing in it redoes the loader's relocation, TLS or stack alignment work, and it only passes when the loader got those right. `make corrupt-tests` feeds broken metadata, bad or moved program headers, a foreign architecture and oversized files, and checks that each one is refused with exit status 1 and the right message instead of a crash. `make inspect` shows the ELF layout of the samples and `make clean` removes everything.
 
 ## Layout
 

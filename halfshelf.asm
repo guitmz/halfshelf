@@ -86,141 +86,27 @@ entry $
     cmp rax, [fstat.st_size]
     jne fileReadFailed
 include "loader/validate.inc"
-; Allocate the synthetic target stack mapping. Creates the RW stack mapping
-; that later phases will populate, reserves enough room for argv/envp/auxv
-; pointer tables and copied string payloads, but does not write the final
-; stack contents yet, later phases may still need to patch auxv values
-; based on TLS decisions
-allocateStack:
-    xor rdi, rdi                                  ; OS will choose mapping destination
-    mov rsi, STACK_SIZE
-    mov rdx, PROT_READ or PROT_WRITE              ; protect RW by default
-    mov r10, MAP_PRIVATE or MAP_ANON              ; pages will be private and anonymous
-    mov r8, -1                                    ; no fd because anonymous duh
-    xor r9, r9
-    mov rax, SYS_MMAP
-    syscall
-    test rax, rax
-    js mmapFailed
-    mov qword [stackAddr], rax                    ; save stack mmap address for future use
-    lea rsi, [dbgStackMsg]
-    mov rdx, dbgStackMsgLen
-    mov rax, [stackAddr]
-    call debugPrintHexLine
-; Main image program header walk. scanDynImage already recorded PT_DYNAMIC
-; and PT_TLS and checked the table fits in the staged file, so this walk reads
-; the same staged headers, applies PT_GNU_STACK, maps the one PT_LOAD segment
-; RW, populates it, zeroes bss, then mprotects it to the final PF_*
-; permissions, and computes phdrRuntime for AT_PHDR if the phdr table lives
-; inside the one load segment
-processPhdrs:
-    mov qword [phdrRuntime], 0
-    lea r12, [buffer]
-    add r12, [ehdr.phoff]                         ; r12 walks the staged phdr table
-    movzx ebx, word [ehdr.phnum]                  ; rbx counts the headers left
-    .loopPhdr:
-        test rbx, rbx
-        jz relocate                               ; all phdrs done, apply relocations next
-        mov rsi, r12
-        lea rdi, [phdr]
-        mov ecx, sizeof.PHDR
-        rep movsb
-        cmp dword [phdr.type], PT_GNU_STACK
-        jne .notStack
-            mov r8d, [phdr.flags]
-            ELF_FLAGS_TO_PROT r8d, edx
-            mov [stackProt], dl                   ; install the final stack protection derived from PT_GNU_STACK
-            mov rdi, [stackAddr]
-            mov rsi, STACK_SIZE
-            mov rax, SYS_MPROTECT
-            syscall
-            test rax, rax
-            js mprotectFailed
-        .notStack:
-            cmp dword [phdr.type], PT_LOAD
-            jne .next_phdr
-            ; All bytes copied from the file must actually exist in the staged
-            ; ELF image. The loader allows bss segments (filesz == 0)
-            ; but not file ranges that overrun the input buffer
-            mov rax, [phdr.filesz]
-            cmp rax, [phdr.memsz]
-            ja invalidSegment
-            mov rax, [phdr.offset]
-            cmp rax, [fstat.st_size]
-            ja invalidSegment
-            mov rdx, [phdr.filesz]
-            mov rcx, [fstat.st_size]
-            sub rcx, rax
-            cmp rdx, rcx
-            ja invalidSegment
-            mov rax, [ehdr.phoff]
-            cmp rax, [phdr.offset]
-            jb .notPhdrHost
-            mov rdx, [phdr.offset]
-            add rdx, [phdr.filesz]
-            cmp rax, rdx
-            jae .notPhdrHost
-            mov rdx, [baseAddr]                   ; start from the chosen ET_DYN load bias
-            add rdx, [phdr.vaddr]
-            add rdx, rax                          ; move by the phdr table's file offset inside the ELF image
-            sub rdx, [phdr.offset]                ; subtract this segment's file offset to convert file offset -> runtime address
-            mov [phdrRuntime], rdx                ; save the future AT_PHDR runtime pointer for stack rebuilding
-            .notPhdrHost:
-            cmp qword [phdr.memsz], 0             ; zero sized PT_LOAD segments do not need mmap/copy/protect work
-            je .next_phdr
-; compute the mapped segment range, rounded to whole pages
-            mov r15, [phdr.vaddr]                ; r15 = original segment runtime start address from p_vaddr
-            and r15, -PAGE_SIZE                  ; round the mapping start down so mmap begins on a whole page
-            mov r14, [phdr.vaddr]
-            sub r14, r15                          ; in-page offset from the rounded base to the true segment start
-            mov r13, [phdr.memsz]                 ; unrounded in-memory segment size from p_memsz
-            add r13, r14                          ; include the in-page offset so the mapping fully covers the segment bytes
-            add r13, PAGE_SIZE - 1                ; bias upward before rounding the mapping size to a whole page count
-            and r13, -PAGE_SIZE
-; Map a writable scratch view for this segment, populate it, then tighten
-; protections to match the ELF flags
-           mov rdi, [baseAddr]
-           add rdi, r15
-           mov rsi, r13
-           mov rdx, PROT_READ or PROT_WRITE        ; temporary RW permissions while bytes are copied and bss is cleared
-           mov r10, MAP_PRIVATE or MAP_ANON or MAP_FIXED   ; force this PT_LOAD to land exactly inside the reserved span
-           mov r8, -1
-           xor r9, r9
-           mov rax, SYS_MMAP
-           syscall
-           test rax, rax
-           js mmapFailed
-           lea rsi, [dbgMapMainMsg]
-           mov rdx, dbgMapMainMsgLen
-           mov rax, [baseAddr]
-           add rax, r15
-           call debugPrintHexLine
-; copy the segment contents from the in-memory ELF image
-           lea rsi, [buffer]
-           add rsi, [phdr.offset]
-           mov rdi, [baseAddr]
-           add rdi, [phdr.vaddr]
-           mov rcx, [phdr.filesz]
-           rep movsb
-; fill .bss with zeros, rdi already sits at segmentStart + filesz
-           mov rcx, [phdr.memsz]
-           sub rcx, [phdr.filesz]                 ; filesz <= memsz was checked above
-           xor eax, eax
-           rep stosb
-; set phdr protections
-           mov r8d, [phdr.flags]                  ; ELF PF_* bits that describe the segment's final permissions
-           ELF_FLAGS_TO_PROT r8d, edx
-           mov rdi, [baseAddr]
-           add rdi, r15
-           mov rsi, r13
-           mov rax, SYS_MPROTECT
-           syscall                                ; replace the temporary RW mapping permissions with the ELF final ones
-           test rax, rax
-           js mprotectFailed
-    .next_phdr:
-        add r12, sizeof.PHDR
-        dec rbx
-        jmp .loopPhdr
+; Map the one PT_LOAD and copy its file bytes in. Fresh pages are already zero,
+; so bss needs no work
+loadImage:
+    mov rax, [loadFilesz]
+    cmp rax, [loadMemsz]
+    ja invalidSegment
+    cmp rax, [fstat.st_size]
+    ja invalidSegment
+    mov rax, [loadMemsz]
+    lea rbx, [buffer]
+    add rbx, [ehdr.phoff]
+    call mapImageAndStack
+    lea rsi, [buffer]
+    mov rdi, [baseAddr]
+    mov rcx, [loadFilesz]
+    rep movsb
+    mov rax, [ehdr.phoff]
+    cmp rax, [loadFilesz]
+    jae relocate                                  ; headers outside the image leave AT_PHDR at 0
+    add rax, [baseAddr]
+    mov [phdrRuntime], rax
 
 include "loader/reloc.inc"
 include "loader/stack.inc"

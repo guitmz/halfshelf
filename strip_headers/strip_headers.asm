@@ -59,14 +59,15 @@ macro WRITE_KEY_HEX keySym, valueSym
     call writeKeyHex
 }
 
-; every failure path in this tool ends here: print one fixed message, exit 1.
-; nothing needs unwinding since we never hold more state than a couple of fds
+; every failure path in this tool ends here. The write result is ignored, there
+; is nowhere left to report it
 macro WRITE_AND_EXIT msgSym, lenSym
 {
-    mov rdi, STDOUT
+    mov rdi, STDERR
     lea rsi, [msgSym]
     mov rdx, lenSym
-    call writeBuf
+    mov rax, SYS_WRITE
+    syscall
     mov edi, 1
     mov eax, SYS_EXIT
     syscall
@@ -164,6 +165,8 @@ entry $
     jne invalidElf
     cmp byte [buf + EHDR.data], ELFDATA2LSB
     jne invalidElf
+    cmp word [buf + EHDR.machine], EM_X86_64
+    jne invalidElf
     cmp word [buf + EHDR.type], ET_DYN
     jne invalidElf
     cmp word [buf + EHDR.phentsize], sizeof.PHDR      ; a mismatched phentsize would desync every offset below, so bail before the scan starts
@@ -189,11 +192,11 @@ entry $
     add rax, rdx
     mov [headerSpan], rax
 
-    ; The phdr table must lie inside the file we actually read, otherwise the
-    ; scan below walks past buf. phoff is checked first so the sum cannot wrap
-    mov rax, [phoffValue]
-    cmp rax, [fileStat.st_size]
-    ja invalidShelf
+    ; Everything before headerSpan is dropped, so the phdr table has to follow
+    ; the ELF header directly or real code would be lost. It must also lie
+    ; inside the file we actually read
+    cmp qword [phoffValue], sizeof.EHDR
+    jne invalidShelf
     mov rax, [headerSpan]
     cmp rax, [fileStat.st_size]
     ja invalidShelf
@@ -355,12 +358,7 @@ entry $
     mov rdx, 1
     call writeBuf
 
-    mov rdi, [metaFd]
-    mov rax, SYS_CLOSE
-    syscall
-    test rax, rax
-    js closeFailed
-    jmp .doneSuccess
+    jmp .metaWritten
 
     ; same fields as the text sidecar above, same order, just packed as raw
     ; little-endian u64s back to back instead of hex text lines, so the
@@ -432,13 +430,12 @@ entry $
     imul rdx, [phentsizeValue]
     call writeBuf                                      ; offset 144 onward are  phdr table bytes, same content as the hex dump above, just not hex-encoded
 
-    ; two exit points rather than one shared tail: this one ends the binary
-    ; sidecar path just above, .doneSuccess ends the text sidecar path further
-    ; up, both just exit 0, there was no reason to jmp back and share it
-    mov edi, 0
-    mov eax, SYS_EXIT
+    .metaWritten:
+    mov rdi, [metaFd]
+    mov rax, SYS_CLOSE
     syscall
-    .doneSuccess:
+    test rax, rax
+    js closeFailed
     mov edi, 0
     mov eax, SYS_EXIT
     syscall
@@ -561,18 +558,8 @@ writeU64Le:
 ; reached either when argc matched neither invocation shape, or when argc was
 ; 5 but argv[1] wasn't exactly "--headless-bin", every label below this one
 ; instead comes from a syscall failing partway through the real work
-;
-; functionally identical to WRITE_AND_EXIT usageMsg, usageMsgLen, just written
-; out longhand here rather than through the macro
 usage:
-    mov rdi, STDOUT
-    lea rsi, [usageMsg]
-    mov rdx, usageMsgLen
-    call writeBuf
-    mov edi, 1
-    mov eax, SYS_EXIT
-    syscall
-
+    WRITE_AND_EXIT usageMsg, usageMsgLen
 openFailed: 
     WRITE_AND_EXIT openFailedMsg, openFailedMsgLen
 fstatFailed:
@@ -594,7 +581,7 @@ segment readable
 usageMsg            db "Usage: strip_headers <input-elf> <output-payload> <output-meta>", 0xa, \
                        "   or: strip_headers --headless-bin <input-elf> <output-payload> <output-meta>", 0xa
 usageMsgLen         = $ - usageMsg
-binArg              db "--headless-bin" 
+binArg              db "--headless-bin", 0 ; the NUL makes the flag check an exact match
 binArgLen           = $ - binArg
 metaMagic           db "SHELFMETA1", 0xa
 metaMagicLen        = $ - metaMagic
