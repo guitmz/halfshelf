@@ -12,8 +12,6 @@ dbgLoadBiasMsg      db "halfshelf: load bias = "
 dbgLoadBiasMsgLen   = $ - dbgLoadBiasMsg
 dbgStackMsg         db "halfshelf: synthetic stack base = "
 dbgStackMsgLen      = $ - dbgStackMsg
-dbgMapMainMsg       db "halfshelf: mapping SHELF PT_LOAD at "
-dbgMapMainMsgLen    = $ - dbgMapMainMsg
 dbgMemfdMsg         db "halfshelf: ingesting SHELF payload from stdin via memfd", 0xa
 dbgMemfdMsgLen      = $ - dbgMemfdMsg
 dbgRelocMsg         db "halfshelf: applying direct entry relocations", 0xa
@@ -27,7 +25,7 @@ dbgJumpMainMsgLen   = $ - dbgJumpMainMsg
 
 versionMsg    db "halfshelf: SHELF focused userland exec loader v0.0.1 by TMZ (c) 2026", 0xa
 versionMsgLen = $ - versionMsg
-usageMsg      db "Usage: halfshelf <path-to-shelf-elf>", 0xa
+usageMsg      db "Usage: halfshelf <path-to-shelf-elf> [args...]", 0xa
 usageMsgLen   = $ - usageMsg
 
 invalidElfMsg        db "halfshelf: target does not look like a valid ELF64 file", 0xa
@@ -68,8 +66,12 @@ closeFailedMsg             db "halfshelf: finished loading, but close(2) on the 
 closeFailedMsgLen          = $ - closeFailedMsg
 mmapFailedMsg              db "halfshelf: mmap(2) failed while laying out the SHELF image", 0xa
 mmapFailedMsgLen           = $ - mmapFailedMsg
-invalidTlsMsg              db "halfshelf: PT_TLS initializer is larger than the TLS block", 0xa
+invalidTlsMsg              db "halfshelf: PT_TLS size or alignment is not valid", 0xa
 invalidTlsMsgLen           = $ - invalidTlsMsg
+invalidAddressMsg          db "halfshelf: an address or alignment does not fit the loaded image", 0xa
+invalidAddressMsgLen       = $ - invalidAddressMsg
+relrMsg                    db "halfshelf: warning, DT_RELR relocations are left to the target", 0xa
+relrMsgLen                 = $ - relrMsg
 mprotectFailedMsg          db "halfshelf: mprotect(2) rejected the final segment permissions", 0xa
 mprotectFailedMsgLen       = $ - mprotectFailedMsg
 archPrctlFailedMsg         db "halfshelf: arch_prctl(2) failed while installing PT_TLS state", 0xa

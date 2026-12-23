@@ -25,7 +25,6 @@ argvDst             rq 1
 envpDst             rq 1
 auxvDst             rq 1
 stringWritePtr      rq 1
-totalStringBytes    rq 1
 
 stackAddr       rq 1
 baseAddr        rq 1
@@ -55,11 +54,8 @@ jmprelAddr  rq 1
 jmprelSize  rq 1
 pltrelType  rq 1
 
-imageMinVaddr   rq 1
-imageMaxVaddr   rq 1
 imageSpanSize   rq 1
 
-stackProt       db PROT_READ or PROT_WRITE
 debugHexBuf     rb 19
 buffer          rb BUFFER_SIZE
 metaBuffer      rb BUFFER_SIZE

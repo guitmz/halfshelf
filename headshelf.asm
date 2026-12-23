@@ -105,6 +105,17 @@ entry $
 
     call parseMetaDispatch
 
+    ; The rest of the header is constant for every SHELF image
+    mov dword [ehdr.magic], 0x464c457f
+    mov byte [ehdr.class], ELFCLASS64
+    mov byte [ehdr.data], ELFDATA2LSB
+    mov byte [ehdr.elfversion], 1
+    mov byte [ehdr.os], 3
+    mov word [ehdr.type], ET_DYN
+    mov word [ehdr.machine], EM_X86_64
+    mov dword [ehdr.version], EV_CURRENT
+    mov word [ehdr.ehsize], sizeof.EHDR
+
     ; Both metadata formats get the same checks here, so a hand edited text
     ; sidecar cannot get past anything the binary one would reject
     movzx eax, word [ehdr.phentsize]
@@ -212,37 +223,10 @@ entry $
     cmp [fstat.st_size], rax                  ; fstat.st_size here is the freshly staged payload size, not the original loadFilesz from metadata
     jne invalidMeta
 
-    ; Reserve and populate the one SHELF PT_LOAD mapping
+    ; Map and populate the one SHELF PT_LOAD
     mov rax, [loadMemsz]
-    add rax, PAGE_SIZE - 1                    ; rounds the mapping size up to a whole page, memsz (not filesz) drives this since BSS/zero-fill still needs backing pages
-    and rax, -PAGE_SIZE                       ; -PAGE_SIZE as a mask only works because PAGE_SIZE is a power of two
-    mov [imageSpanSize], rax                  ; read back by mprotect below and by the stack/reloc code as the image's mapped length
-
-    lea rsi, [dbgReserveDynMsg]               ; Dyn here refers to the ET_DYN image reservation below, not PT_DYNAMIC
-    mov rdx, dbgReserveDynMsgLen
-    call debugWrite
-
-    xor rdi, rdi                              ; NULL hint lets the kernel place the mapping, nothing here depends on a fixed address
-    mov rsi, [imageSpanSize]
-    mov rdx, PROT_READ or PROT_WRITE          ; mapped RW first since the payload bytes still need to be copied in below, final protections land later via mprotect
-    mov r10, MAP_PRIVATE or MAP_ANON          ; payload bytes are copied in by hand rather than mmap'd straight from a file
-    mov r8, -1                                ; ignored since MAP_ANON is set, but Linux still wants -1 
-    xor r9, r9                                ; irrelevant for an anonymous mapping
-    mov rax, SYS_MMAP
-    syscall
-    test rax, rax
-    js mmapFailed
-    mov [baseAddr], rax                       ; the real load bias, replacing the placeholder zero set while parsing metadata above
-
-    lea rsi, [dbgLoadBiasMsg]
-    mov rdx, dbgLoadBiasMsgLen
-    mov rax, [baseAddr]
-    call debugPrintHexLine
-
-    lea rsi, [dbgMapMainMsg]
-    mov rdx, dbgMapMainMsgLen
-    mov rax, [baseAddr]
-    call debugPrintHexLine
+    lea rbx, [phdrBlob]
+    call mapImageAndStack
 
     mov rdi, [baseAddr]
     call synthesizeHeaders                   ; writes the reconstructed ehdr + phdr table into the mapping before the payload copy below can safely land after headerSpan
@@ -251,15 +235,6 @@ entry $
     lea rsi, [buffer]
     mov rcx, [fstat.st_size]
     rep movsb                                 ; copies the stripped payload bytes in one shot now that the mapping is writable
-
-    mov r8d, dword [loadFlags]
-    ELF_FLAGS_TO_PROT r8d, edx                ; loadFlags carries raw ELF PF_* bits, this macro is the only place they get translated into PROT_* values
-    mov rdi, [baseAddr]
-    mov rsi, [imageSpanSize]                  ; protects the whole image span in one call, since a SHELF image only ever has the one PT_LOAD
-    mov rax, SYS_MPROTECT
-    syscall
-    test rax, rax
-    js mprotectFailed
 
     mov rax, [baseAddr]
     add rax, [phoffValue]
@@ -275,27 +250,6 @@ entry $
     je .noTls
     mov byte [hasTls], 1
     .noTls:
-    mov byte [stackProt], PROT_READ or PROT_WRITE  ; unlike halfshelf, headless mode never re-scans phdrs for PT_GNU_STACK, so the stack is always RW
-
-    ; Allocate the synthetic target stack and continue with the shared entry 
-    ; relocation/TLS/stack logic
-allocateStack:
-    xor rdi, rdi
-    mov rsi, STACK_SIZE                       ; fixed 8 mb reservation for the rebuilt argv/envp/auxv plus target stack usage, not resized dynamically
-    mov rdx, PROT_READ or PROT_WRITE
-    mov r10, MAP_PRIVATE or MAP_ANON
-    mov r8, -1
-    xor r9, r9
-    mov rax, SYS_MMAP
-    syscall
-    test rax, rax
-    js mmapFailed
-    mov [stackAddr], rax                      ; base of the brand new stack mapping stack.inc finishes populating
-    lea rsi, [dbgStackMsg]
-    mov rdx, dbgStackMsgLen
-    mov rax, [stackAddr]
-    call debugPrintHexLine
-    jmp relocate                              ; hands off into the shared reloc/TLS/stack pipeline from here, same entry point halfshelf uses
 
 include "loader/reloc.inc"                    ; shared with halfshelf, handles PT_DYNAMIC RELA/JMPREL relocations against baseAddr
 include "loader/stack.inc"                    ; shared with halfshelf, builds the target's TLS block and synthetic stack, then jumps to the entry point
@@ -347,13 +301,17 @@ parseMetaText:
     mov rcx, metaPhnumKeyLen
     call expectPrefix
     call parseHexLine
-    mov word [ehdr.phnum], ax               ; e_phnum is only 16 bits wide in ELF64, parseHexLine's 64 bit accumulator gets truncated 
+    cmp rax, 0xffff                           ; e_phnum is only 16 bits wide in ELF64
+    ja invalidMeta
+    mov word [ehdr.phnum], ax
 
     lea rdi, [metaPhentsizeKey]
     mov rcx, metaPhentsizeKeyLen
     call expectPrefix
     call parseHexLine
-    mov word [ehdr.phentsize], ax             ; same 16 bit truncation as phnum, a normal ELF64 PHDR table has phentsize = 0x38
+    cmp rax, 0xffff
+    ja invalidMeta
+    mov word [ehdr.phentsize], ax
 
     lea rdi, [metaHeaderSpanKey]
     mov rcx, metaHeaderSpanKeyLen
@@ -435,18 +393,10 @@ parseMetaText:
     lea rdi, [phdrBlob]
     call decodeHexBlobLine                    ; the only variable length metadata field, hence the dedicated blob decoder instead of parseHexLine
 
-    ; the rest of the header is reconstructed from constants, not the sidecar: a SHELF image only ever comes from this project's own strip tool and always has this exact shape
-    mov word [ehdr.type], ET_DYN
-    mov dword [ehdr.magic], 0x464c457f        ; the .ELF magic, little-endian dword
-    mov byte [ehdr.class], ELFCLASS64
-    mov byte [ehdr.data], ELFDATA2LSB
-    mov byte [ehdr.elfversion], 1
-    mov byte [ehdr.os], 3
-    mov byte [ehdr.abiversion], 0
-    mov word [ehdr.machine], EM_X86_64        ; anything else in a real ELF file would mean a foreign architecture (aliens dude meme)
-    mov dword [ehdr.version], EV_CURRENT
-    mov word [ehdr.ehsize], sizeof.EHDR
-    mov qword [baseAddr], 0                   ; just an initial value, the mmap further down overwrites it with the real load bias before anything reads it
+    lea rax, [metaBuffer]
+    add rax, [metaStat.st_size]
+    cmp rsi, rax                              ; trailing bytes are invalid here too
+    jne invalidMeta
     ret
 
 parseMetaBin:
@@ -530,19 +480,6 @@ parseMetaBin:
     lea rdi, [phdrBlob]                          ; scratch buffer that later synthesizeHeaders copies from
     mov rcx, r8                                  ; number of phdr bytes to copy
     rep movsb
-
-    ; same reconstructed header constants as the text format path above
-    mov word [ehdr.type], ET_DYN
-    mov dword [ehdr.magic], 0x464c457f
-    mov byte [ehdr.class], ELFCLASS64
-    mov byte [ehdr.data], ELFDATA2LSB
-    mov byte [ehdr.elfversion], 1
-    mov byte [ehdr.os], 3
-    mov byte [ehdr.abiversion], 0
-    mov word [ehdr.machine], EM_X86_64        
-    mov dword [ehdr.version], EV_CURRENT
-    mov word [ehdr.ehsize], sizeof.EHDR
-    mov qword [baseAddr], 0
     ret
 
 synthesizeHeaders:
@@ -616,39 +553,18 @@ expectNl:
     ret
 
 parseHexLine:
-    xor rax, rax                              ; accumulator for the decoded value, every caller expects the result back in rax
+    xor edx, edx
     .loop:
-        mov dl, [rsi]
-        cmp dl, 0xa                            ; newline also ends a hex value line here, same convention expectNl checks explicitly for the header line
-        je .done
-        test dl, dl
-        jz invalidMeta                        ; a NUL before the newline means the value was cut off
-        shl rax, 4
-        cmp dl, '0'
-        jb invalidMeta
-        cmp dl, '9'
-        jbe .digit
-        cmp dl, 'a'
-        jb .checkUpper
-        cmp dl, 'f'
-        ja invalidMeta
-        sub dl, 'a' - 0xa
-        jmp .store
-        .checkUpper:
-        cmp dl, 'A'
-        jb invalidMeta
-        cmp dl, 'F'
-        ja invalidMeta
-        sub dl, 'A' - 0xa
-        jmp .store
-        .digit:
-        sub dl, '0'
-        .store:
-        add al, dl
+        mov al, [rsi]
         inc rsi
+        cmp al, 0xa
+        je .done
+        call parseNibble                      ; also refuses the NUL of a cut off value
+        shl rdx, 4
+        or dl, al
         jmp .loop
     .done:
-    inc rsi                                   ; leaves rsi just past the trailing newline, ready for whatever expectPrefix/parseHexLine call comes next
+    mov rax, rdx
     ret
 
 ; decodes a long run of ASCII hex pairs with no separators, used only for phdr_hex since its length isn't fixed
@@ -683,7 +599,7 @@ decodeHexBlobLine:
     jne invalidMeta
     ret
 
-; like the mapping parseHexLine inlines above, factored out here since decodeHexBlobLine needs it twice per byte
+; turns the ASCII hex digit in al into its value
 parseNibble:
     cmp al, '0'
     jb invalidMeta

@@ -24,7 +24,13 @@ prepareTlsAndStack:
     jnz .tlsAlignReady
     mov rax, 1                                    ; zero = no special alignment
     .tlsAlignReady:
+    lea rcx, [rax - 1]
+    test rcx, rax                                 ; only a power of two passes
+    jnz invalidTls
     mov rcx, [tlsMemsz]
+    mov rdx, rcx
+    or rdx, rax
+    js invalidTls                                 ; sizes this large would wrap below
     add rcx, rax
     dec rcx
     mov rdx, rax
@@ -45,16 +51,9 @@ prepareTlsAndStack:
     add rcx, rax                                  ; add enough slack to round the TCB up to its required alignment
     add rcx, 15
     and rcx, -16                                  ; final anonymous mapping length for the direct entry TLS area
-    mov rdi, 0                                    ; let the kernel choose the TLS mapping address
     mov rsi, rcx
-    mov rdx, PROT_READ or PROT_WRITE
-    mov r10, MAP_PRIVATE or MAP_ANON
-    mov r8, -1
-    xor r9, r9
-    mov rax, SYS_MMAP
-    syscall
-    test rax, rax
-    js mmapFailed
+    mov edx, PROT_READ or PROT_WRITE
+    call mapAnon
     ; TCB goes right after the rounded block, aligned up. The TCB alignment is
     ; a multiple of p_align, so the block start below is p_align aligned too
     mov rdi, rax
@@ -156,7 +155,7 @@ prepareStackImage:
         jz .countEnvStrings
         mov rdi, [rsi]                            ; pointer to the current argument string
         .countArgStringBytes:
-            inc rcx                               ; account for the next byte in totalStringBytes
+            inc rcx                               ; account for the next byte
             mov al, [rdi]
             inc rdi
             test al, al                           ; the first NUL byte ends this argument string
@@ -181,11 +180,10 @@ prepareStackImage:
         dec rdx
         jmp .countEnvStringsLoop
     .countStringsDone:
-    mov [totalStringBytes], rcx
     cmp rcx, STACK_STRING_SIZE
     jg stackStorageTooSmall
     mov rax, [stackAddr]
-    add rax, STACK_STORAGE_SIZE
+    add rax, STACK_GUARD_SIZE
     mov [stringWritePtr], rax
     mov rax, [stackAddr]
     add rax, STACK_SIZE
